@@ -13,10 +13,9 @@
 #include <sstream>
 #include <vector>
 
-using Clock = std::chrono::steady_clock;
-
-const int PACKET_SIZE = 1200;
-const uint32_t MAGIC = 0x5041434b;
+#include "lab.hpp"
+#include <algorithm>
+#include <sys/time.h>
 
 void sendText(int socket, const std::string& text) {
     size_t sent = 0;
@@ -39,7 +38,7 @@ public:
         close(udp);
     }
 
-    void run(const char* ip, int port, int mbps, int seconds, const char* csvPath, int bufferBytes) {
+    void run(const char* ip, int port, int mbps, int seconds, const char* csvPath, int bufferBytes, int sleepUs) {
         tcp = socket(AF_INET, SOCK_STREAM, 0);
         udp = socket(AF_INET, SOCK_DGRAM, 0);
         if (tcp < 0 || udp < 0) throw std::runtime_error("Не удалось создать сокеты");
@@ -52,6 +51,8 @@ public:
         if (getsockopt(udp, SOL_SOCKET, SO_SNDBUF, &sndbuf, &optionSize) < 0)
             throw std::runtime_error("Не удалось прочитать SO_SNDBUF");
 
+        timeval timeout{3, 0};
+        if (setsockopt(tcp, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) throw std::runtime_error("Ошибка таймаута TCP");
         sockaddr_in server{};
         server.sin_family = AF_INET;
         server.sin_port = htons(port);
@@ -62,16 +63,22 @@ public:
         if (connect(tcp, reinterpret_cast<sockaddr*>(&server), sizeof(server)) < 0)
             throw std::runtime_error("Не удалось подключиться: сначала запусти приёмник");
 
-        uint32_t runId = static_cast<uint32_t>(std::time(nullptr));
+        // Для UDP connect только задаёт адрес назначения, рукопожатия здесь нет.
+        if (connect(udp, reinterpret_cast<sockaddr*>(&server), sizeof(server)) < 0)
+            throw std::runtime_error("Не удалось задать адрес назначения UDP");
+        uint32_t runId = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
         long long planned = 1LL * mbps * 1000000 * seconds / (PACKET_SIZE * 8);
 
+        if (planned > MAX_PACKETS) throw std::runtime_error("Сократи длительность: максимум 50 млн пакетов");
         std::string config = std::to_string(runId) + " " + std::to_string(mbps) + " " +
                              std::to_string(seconds) + " " + std::to_string(planned) + " " +
-                             std::to_string(sndbuf) + "\n";
+                             std::to_string(sndbuf) + " " + std::to_string(sleepUs) + "\n";
 
         sendText(tcp, config);
 
         char ready;
+        waitReadable(tcp);
         if (recv(tcp, &ready, 1, MSG_WAITALL) != 1 || ready != 'R')
             throw std::runtime_error("Приёмник не подтвердил готовность");
 
@@ -79,11 +86,9 @@ public:
         uint32_t header[3] = {htonl(MAGIC), htonl(runId), 0};
 
         long long attempts = 0, sent = 0, errors = 0;
-        long long interval = 1LL * PACKET_SIZE * 8 * 1000 / mbps;
-
         auto start = Clock::now();
-        auto end = start + std::chrono::seconds(seconds);
-
+        double cpuStart = cpuSeconds(), sleepTime = 0;
+        long long maxBatch = 0;
         std::vector<std::string> samples;
         double previousTime = 0;
         long long previousSent = 0;
@@ -105,50 +110,53 @@ public:
 
         std::cout << "Отправка: " << mbps << " Мбит/с, " << seconds << " с" << std::endl;
 
-        for (long long slot = 0; slot < planned; ++slot) {
-            std::this_thread::sleep_until(start + std::chrono::nanoseconds(slot * interval));
-
+        bool peerClosed = false;
+        while (attempts < planned && !stopped && !peerClosed) {
+            auto before = Clock::now();
+            std::this_thread::sleep_for(std::chrono::microseconds(sleepUs));
             auto now = Clock::now();
-            if (now >= end) break;
+            sleepTime += std::chrono::duration<double>(now - before).count();
+            double t = std::chrono::duration<double>(now - start).count();
+            // Сколько отправок созрело на момент пробуждения (не перескакиваем через долг).
+            long long due = std::min(planned, static_cast<long long>(t * mbps * 1e6 / (PACKET_SIZE * 8)));
+            long long batchStart = attempts;
+            while (attempts < due && !stopped) {
+                header[2] = htonl(static_cast<uint32_t>(sent));
+                std::memcpy(packet, header, sizeof(header));
+                ++attempts;
 
-            long long currentSlot = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count() / interval;
-            if (currentSlot > slot) slot = currentSlot;
-            if (slot >= planned) break;
-
-            header[2] = htonl(static_cast<uint32_t>(sent));
-            std::memcpy(packet, header, sizeof(header));
-            ++attempts;
-
-            if (sendto(udp, packet, sizeof(packet), MSG_DONTWAIT,
-                       reinterpret_cast<sockaddr*>(&server), sizeof(server)) == PACKET_SIZE) {
-                ++sent;
-            } else {
-                if (errors == 0) std::cerr << "Первая ошибка UDP: " << std::strerror(errno) << '\n';
-                ++errors;
+                if (send(udp, packet, sizeof(packet), MSG_DONTWAIT) == PACKET_SIZE) {
+                    ++sent;
+                } else {
+                    if (errors == 0) std::cerr << "Первая ошибка UDP: " << std::strerror(errno) << '\n';
+                    ++errors;
+                }
             }
-
-            if (std::chrono::duration<double>(Clock::now() - start).count() - previousTime >= 1)
+            maxBatch = std::max(maxBatch, attempts - batchStart);
+            if (std::chrono::duration<double>(Clock::now() - start).count() - previousTime >= 1) {
                 sample();
+                pollfd control{tcp, POLLIN, 0};
+                peerClosed = poll(&control, 1, 0) > 0;
+            }
         }
 
-        std::this_thread::sleep_until(end);
         sample();
 
         double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
         double actualMbps = sent * PACKET_SIZE * 8.0 / elapsed / 1000000;
 
-        sendText(tcp, std::to_string(attempts) + " " + std::to_string(sent) + " " +
-                      std::to_string(errors) + " " + std::to_string(elapsed) + "\n");
-
-        std::ofstream csv(csvPath, std::ios::app);
-        if (!csv) throw std::runtime_error("Не удалось открыть CSV");
-
-        if (csv.tellp() == 0)
-            csv << "run_id,target_mbps,packet_bytes,seconds,actual_seconds,planned,attempts,sent,send_errors,unsent_slots,actual_mbps,sndbuf_actual\n";
-
+        double workTime = elapsed - sleepTime;
+        double workPercent = 100 * workTime / elapsed;
+        double cpuPercent = 100 * (cpuSeconds() - cpuStart) / elapsed;
+        std::string status = stopped ? "interrupted" : peerClosed ? "peer_closed" : "complete";
+        try {
+            sendText(tcp, std::to_string(attempts) + " " + std::to_string(sent) + " " +
+                          std::to_string(errors) + " " + std::to_string(elapsed) + " " + status + "\n");
+        } catch (const std::exception&) { if (!stopped) status = "peer_closed"; }
+        auto csv = openCsv(csvPath, "run_id,target_mbps,packet_bytes,seconds,actual_seconds,planned,attempts,sent,send_errors,remaining,actual_mbps,sndbuf_actual,sleep_us,work_seconds,sleep_seconds,work_percent,cpu_percent,max_batch,status");
         csv << runId << ',' << mbps << ',' << PACKET_SIZE << ',' << seconds << ',' << elapsed << ','
             << planned << ',' << attempts << ',' << sent << ',' << errors << ','
-            << planned - attempts << ',' << actualMbps << ',' << sndbuf << '\n';
+            << planned - attempts << ',' << actualMbps << ',' << sndbuf << ',' << sleepUs << ',' << workTime << ',' << sleepTime << ',' << workPercent << ',' << cpuPercent << ',' << maxBatch << ',' << status << '\n';
 
         csv.close();
         if (!csv) throw std::runtime_error("Не удалось сохранить CSV");
@@ -163,31 +171,34 @@ public:
         if (!timeline) throw std::runtime_error("Не удалось сохранить timeline CSV");
 
         std::cout << "Успешных отправок: " << sent << ", ошибок: " << errors
-                  << "\nПропущено слотов отправки: " << planned - attempts
+                  << "\nНе выполнено попыток: " << planned - attempts
                   << "\nФактическая скорость: " << actualMbps << " Мбит/с"
                   << "\nМетрики: " << csvPath << '\n';
     }
 };
 
 int main(int argc, char* argv[]) {
-    if (argc < 5 || argc > 7) {
-        std::cout << "Запуск: ./sender IP PORT MBPS SECONDS [CSV] [SNDBUF_BYTES]\n"
+    if (argc < 5 || argc > 8) {
+        std::cout << "Запуск: ./sender IP PORT MBPS SECONDS [CSV] [SNDBUF_BYTES] [SLEEP_US]\n"
                      "Пример: ./sender 127.0.0.1 5001 5 60\n";
         return 1;
     }
 
     try {
+        setupSignals();
         int port = std::stoi(argv[2]), mbps = std::stoi(argv[3]), seconds = std::stoi(argv[4]);
 
-        if (port < 1 || port > 65535 || mbps < 1 || mbps > 100 || seconds < 1 || seconds > 3600)
-            throw std::runtime_error("Порт: 1–65535; скорость: 1–100 Мбит/с; длительность: 1–3600 с");
+        if (port < 1 || port > 65535 || mbps < 1 || mbps > 1000 || seconds < 1 || seconds > 3600)
+            throw std::runtime_error("Порт: 1–65535; скорость: 1–1000 Мбит/с; длительность: 1–3600 с");
 
         Sender sender;
-        int bufferBytes = argc == 7 ? std::stoi(argv[6]) : 0;
+        int bufferBytes = argc >= 7 ? std::stoi(argv[6]) : 0;
 
         if (bufferBytes < 0) throw std::runtime_error("Размер буфера не может быть отрицательным");
 
-        sender.run(argv[1], port, mbps, seconds, argc >= 6 ? argv[5] : "sender.csv", bufferBytes);
+        int sleepUs = argc == 8 ? std::stoi(argv[7]) : 1000;
+        if (sleepUs < 1 || sleepUs > 1000000) throw std::runtime_error("Пауза: 1–1000000 мкс");
+        sender.run(argv[1], port, mbps, seconds, argc >= 6 ? argv[5] : "sender-v2.csv", bufferBytes, sleepUs);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

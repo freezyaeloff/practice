@@ -13,21 +13,20 @@
 #include <string>
 #include <vector>
 
-using Clock = std::chrono::steady_clock;
-
-const int PACKET_SIZE = 1200;
-const uint32_t MAGIC = 0x5041434b;
+#include "lab.hpp"
 
 std::string readLine(int socket) {
     std::string line;
     char c;
 
     while (true) {
+        waitReadable(socket);
         ssize_t n = recv(socket, &c, 1, 0);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) throw std::runtime_error("TCP-соединение прервано");
         if (c == '\n') return line;
         line += c;
+        if (line.size() > 256) throw std::runtime_error("Слишком длинная строка параметров");
     }
 }
 
@@ -94,18 +93,22 @@ public:
             throw std::runtime_error("Не удалось занять порт");
 
         std::cout << "Ожидание передатчика на порту " << port << std::endl;
+        waitReadable(listener);
         tcp = accept(listener, nullptr, nullptr);
         if (tcp < 0) throw std::runtime_error("Ошибка accept");
 
         uint32_t runId;
-        int mbps, seconds, sndbuf;
+        int mbps, seconds, sndbuf, sleepUs;
         long long planned;
 
         std::istringstream config(readLine(tcp));
-        if (!(config >> runId >> mbps >> seconds >> planned >> sndbuf) || planned < 1 || planned > 50000000)
+        if (!(config >> runId >> mbps >> seconds >> planned >> sndbuf >> sleepUs) || planned < 1 || planned > MAX_PACKETS)
             throw std::runtime_error("Не удалось прочитать параметры теста");
 
         std::vector<bool> received(static_cast<size_t>(planned), false);
+        long long dropsStart = socketDrops(udp);
+        auto dropDelta = [&]() { auto end = socketDrops(udp); return dropsStart >= 0 && end >= dropsStart ? end - dropsStart : -1LL; };
+        long long badSize = 0, badMagic = 0, foreignRun = 0, badSeq = 0, readErrors = 0;
         auto start = Clock::now();
 
         if (send(tcp, "R", 1, MSG_NOSIGNAL) != 1)
@@ -118,7 +121,8 @@ public:
         bool finished = false;
 
         std::string report;
-        auto deadline = Clock::now() + std::chrono::seconds(seconds + 30);
+        auto deadline = Clock::time_point::max();
+        std::string status = "incomplete";
         std::vector<std::string> samples;
         double previousTime = 0;
         long long previousUnique = 0;
@@ -131,7 +135,7 @@ public:
             std::ostringstream row;
             row.precision(16);
             row << runId << ',' << epoch << ',' << t << ',' << t - previousTime << ',' << unique << ','
-                << duplicates << ',' << reordered << ',' << pendingGaps << ',' << socketDrops(udp) << ','
+                << duplicates << ',' << reordered << ',' << pendingGaps << ',' << dropDelta() << ','
                 << (unique - previousUnique) * PACKET_SIZE * 8.0 / (t - previousTime) / 1e6;
 
             samples.push_back(row.str());
@@ -139,7 +143,7 @@ public:
             previousUnique = unique;
         };
 
-        while (Clock::now() < deadline) {
+        while (!stopped && Clock::now() < deadline) {
             pollfd sockets[2] = {{udp, POLLIN, 0}, {finished ? -1 : tcp, POLLIN, 0}};
 
             if (poll(sockets, 2, 100) < 0) {
@@ -151,11 +155,12 @@ public:
                 char buffer[256];
                 ssize_t n = recv(tcp, buffer, sizeof(buffer), MSG_DONTWAIT);
 
-                if (n == 0) throw std::runtime_error("Передатчик отключился без полного отчёта");
+                if (n == 0) break;
                 if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
-                    throw std::runtime_error("Ошибка чтения TCP");
+                    break;
 
                 if (n > 0) report.append(buffer, static_cast<size_t>(n));
+                if (report.size() > 256) break;
 
                 if (report.find('\n') != std::string::npos) {
                     std::istringstream values(report);
@@ -163,7 +168,8 @@ public:
                     if (!(values >> attempts >> sent >> errors >> elapsed) || sent < 0 ||
                         sent > planned || attempts < sent || attempts > planned ||
                         errors != attempts - sent || elapsed <= 0)
-                        throw std::runtime_error("Некорректный итоговый отчёт");
+                        break;
+                    if (!(values >> status) || (status != "complete" && status != "interrupted" && status != "peer_closed") || (status == "complete" && attempts != planned)) { status = "incomplete"; break; }
 
                     finished = true;
                     deadline = Clock::now() + std::chrono::milliseconds(graceMs);
@@ -177,17 +183,19 @@ public:
 
                     if (n < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-                        throw std::runtime_error("Ошибка чтения UDP");
+                        ++readErrors;
+                        break;
                     }
 
-                    if (n != PACKET_SIZE) continue;
+                    if (n != PACKET_SIZE) { ++badSize; continue; }
 
                     uint32_t header[3];
                     std::memcpy(header, packet, sizeof(header));
-                    if (ntohl(header[0]) != MAGIC || ntohl(header[1]) != runId) continue;
+                    if (ntohl(header[0]) != MAGIC) { ++badMagic; continue; }
+                    if (ntohl(header[1]) != runId) { ++foreignRun; continue; }
 
                     uint32_t seq = ntohl(header[2]);
-                    if (seq >= received.size()) continue;
+                    if (seq >= received.size()) { ++badSeq; continue; }
                     if (received[seq]) { ++duplicates; continue; }
 
                     if (unique > 0 && seq < highest) ++reordered;
@@ -202,33 +210,27 @@ public:
                 sample();
         }
 
-        if (!finished) throw std::runtime_error("Нет отчёта передатчика: итоговые потери неизвестны");
-        if (unique > sent || (unique > 0 && highest >= sent))
-            throw std::runtime_error("Номера пакетов не совпадают с отчётом передатчика");
-
+        bool known = finished && !stopped && unique <= sent && (!unique || highest < sent);
+        if (stopped) status = "interrupted";
+        else if (!known) status = "incomplete";
         sample();
-
-        long long lost = sent - unique;
-        long long drops = socketDrops(udp);
-        double lossPercent = sent ? lost * 100.0 / sent : 0;
-        double txMbps = sent * PACKET_SIZE * 8.0 / elapsed / 1000000;
-        double rxMbps = unique * PACKET_SIZE * 8.0 / elapsed / 1000000;
-
-        std::ofstream csv(csvPath, std::ios::app);
-        if (!csv) throw std::runtime_error("Не удалось открыть CSV");
-
-        if (csv.tellp() == 0)
-            csv << "run_id,target_mbps,packet_bytes,seconds,actual_seconds,planned,attempts,sent,send_errors,unsent_slots,received,lost,loss_percent,duplicates,reordered,rx_socket_drops,tx_mbps,rx_mbps,sndbuf_actual,rcvbuf_actual,grace_ms\n";
-
-        csv << runId << ',' << mbps << ',' << PACKET_SIZE << ',' << seconds << ',' << elapsed << ','
-            << planned << ',' << attempts << ',' << sent << ',' << errors << ',' << planned - attempts << ','
-            << unique << ',' << lost << ',';
-
-        if (sent) csv << lossPercent;
-
-        csv << ',' << duplicates << ',' << reordered << ',' << drops << ',' << txMbps << ',' << rxMbps
-            << ',' << sndbuf << ',' << rcvbuf << ',' << graceMs << '\n';
-
+        auto csv = openCsv(csvPath, "run_id,target_mbps,packet_bytes,seconds,actual_seconds,planned,attempts,sent,send_errors,remaining,received,lost,loss_percent,duplicates,reordered,rx_socket_drops,tx_mbps,rx_mbps,sndbuf_actual,rcvbuf_actual,grace_ms,sleep_us,bad_size,bad_magic,foreign_run,bad_seq,read_errors,status");
+        csv << runId << ',' << mbps << ',' << PACKET_SIZE << ',' << seconds << ',';
+        if (finished) csv << elapsed;
+        csv << ',' << planned << ',';
+        if (finished) csv << attempts << ',' << sent << ',' << errors << ',' << planned - attempts;
+        else csv << ",,,";
+        csv << ',' << unique << ',';
+        if (known) csv << sent - unique;
+        csv << ',';
+        if (known && sent) csv << 100.0 * (sent - unique) / sent;
+        csv << ',' << duplicates << ',' << reordered << ',' << dropDelta() << ',';
+        if (finished) csv << sent * PACKET_SIZE * 8.0 / elapsed / 1e6;
+        csv << ',';
+        if (known) csv << unique * PACKET_SIZE * 8.0 / elapsed / 1e6;
+        csv << ',' << sndbuf << ',' << rcvbuf << ',' << graceMs << ',' << sleepUs << ','
+            << badSize << ',' << badMagic << ',' << foreignRun << ',' << badSeq << ','
+            << readErrors << ',' << status << '\n';
         csv.close();
         if (!csv) throw std::runtime_error("Не удалось сохранить CSV");
 
@@ -242,7 +244,7 @@ public:
         std::ofstream missing(std::string(csvPath) + ".missing.csv", std::ios::app);
         if (missing.tellp() == 0) missing << "run_id,first_sequence,last_sequence\n";
 
-        for (long long seq = 0; seq < sent; ++seq) {
+        for (long long seq = 0; known && seq < sent; ++seq) {
             if (received[seq]) continue;
             long long first = seq;
             while (seq + 1 < sent && !received[seq + 1]) ++seq;
@@ -252,16 +254,10 @@ public:
         missing.close();
         if (!timeline || !missing) throw std::runtime_error("Не удалось сохранить подробные метрики");
 
-        std::cout << "Отправлено успешно: " << sent << ", принято уникальных: " << unique
-                  << "\nПотеряно: " << lost;
-
-        if (sent) std::cout << " (" << lossPercent << "%)";
-        else std::cout << " (процент не определён: нет успешных отправок)";
-
-        std::cout << "\nПовторов: " << duplicates << ", перестановок: " << reordered
-                  << "\nСбросов UDP-сокета: " << drops << " (-1 = недоступно)"
-                  << "\nTX: " << txMbps << " Мбит/с, RX: " << rxMbps << " Мбит/с"
-                  << "\nМетрики: " << csvPath << '\n';
+        std::cout << "Статус: " << status << ", принято уникальных: " << unique;
+        if (known) std::cout << ", потери: " << sent - unique;
+        else std::cout << ", итоговые потери неизвестны";
+        std::cout << "\nМетрики: " << csvPath << '\n';
     }
 };
 
@@ -272,6 +268,7 @@ int main(int argc, char* argv[]) {
     }
 
     try {
+        setupSignals();
         int port = std::stoi(argv[1]);
         if (port < 1 || port > 65535) throw std::runtime_error("Порт: 1–65535");
 
@@ -282,7 +279,7 @@ int main(int argc, char* argv[]) {
         if (bufferBytes < 0 || graceMs < 100 || graceMs > 60000)
             throw std::runtime_error("Буфер >= 0; ожидание поздних пакетов: 100–60000 мс");
 
-        receiver.run(port, argc >= 3 ? argv[2] : "receiver.csv", bufferBytes, graceMs);
+        receiver.run(port, argc >= 3 ? argv[2] : "receiver-v2.csv", bufferBytes, graceMs);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
