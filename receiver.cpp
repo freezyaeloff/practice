@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "lab.hpp"
+#include "udp.hpp"
 
 std::string readLine(int socket) {
     std::string line;
@@ -87,10 +87,17 @@ public:
         address.sin_addr.s_addr = INADDR_ANY;
         address.sin_port = htons(port);
 
-        if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
-            bind(udp, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
-            listen(listener, 1) < 0)
-            throw std::runtime_error("Не удалось занять порт");
+        if (bind(listener, (sockaddr*)&address, sizeof(address)) < 0) {
+            throw std::runtime_error("Ошибка bind TCP");
+        }
+
+        if (bind(udp, (sockaddr*)&address, sizeof(address)) < 0) {
+            throw std::runtime_error("Ошибка bind UDP");
+        }
+
+        if (listen(listener, 1) < 0) {
+            throw std::runtime_error("Ошибка listen");
+        }
 
         std::cout << "Ожидание передатчика на порту " << port << std::endl;
         waitReadable(listener);
@@ -105,9 +112,12 @@ public:
         if (!(config >> runId >> mbps >> seconds >> planned >> sndbuf >> sleepUs) || planned < 1 || planned > MAX_PACKETS)
             throw std::runtime_error("Не удалось прочитать параметры теста");
 
-        std::vector<bool> received(static_cast<size_t>(planned), false);
+        std::vector<bool> received(planned, false);
         long long dropsStart = socketDrops(udp);
-        auto dropDelta = [&]() { auto end = socketDrops(udp); return dropsStart >= 0 && end >= dropsStart ? end - dropsStart : -1LL; };
+        auto dropDelta = [&]() {
+            auto end = socketDrops(udp);
+            return dropsStart >= 0 && end >= dropsStart ? end - dropsStart : -1LL;
+        };
         long long badSize = 0, badMagic = 0, foreignRun = 0, badSeq = 0, readErrors = 0;
         auto start = Clock::now();
 
@@ -130,7 +140,7 @@ public:
         auto sample = [&]() {
             double t = std::chrono::duration<double>(Clock::now() - start).count();
             double epoch = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-            long long pendingGaps = unique ? static_cast<long long>(highest) + 1 - unique : 0;
+            long long pendingGaps = unique ? highest + 1 - unique : 0;
 
             std::ostringstream row;
             row.precision(16);
@@ -144,7 +154,9 @@ public:
         };
 
         while (!stopped && Clock::now() < deadline) {
-            pollfd sockets[2] = {{udp, POLLIN, 0}, {finished ? -1 : tcp, POLLIN, 0}};
+            pollfd sockets[2] = {
+                {udp, POLLIN, 0},
+                {finished ? -1 : tcp, POLLIN, 0}};
 
             if (poll(sockets, 2, 100) < 0) {
                 if (errno == EINTR) continue;
@@ -159,7 +171,7 @@ public:
                 if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
                     break;
 
-                if (n > 0) report.append(buffer, static_cast<size_t>(n));
+                if (n > 0) report.append(buffer, n);
                 if (report.size() > 256) break;
 
                 if (report.find('\n') != std::string::npos) {
