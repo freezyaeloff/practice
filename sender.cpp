@@ -75,7 +75,15 @@ public:
 
         uint32_t runId = microseconds.count();
 
-        long long planned = 1LL * mbps * 1000000 * seconds / (PACKET_SIZE * 8);
+        const long long bitsPerPacket = 8LL * PACKET_SIZE;
+        const long long bitsPerSecond = 1000000LL * mbps;
+
+        long long planned = bitsPerSecond * seconds / bitsPerPacket;
+        const auto packetInterval = std::chrono::nanoseconds(
+            (bitsPerPacket * 1000000000LL + bitsPerSecond - 1) / bitsPerSecond
+        );
+
+        sleepUs = std::chrono::round<std::chrono::microseconds>(packetInterval).count();
 
         if (planned > MAX_PACKETS)
             throw std::runtime_error("Сократи длительность: максимум 50 млн пакетов");
@@ -121,33 +129,42 @@ public:
         std::cout << "Отправка: " << mbps << " Мбит/с, " << seconds << " с" << std::endl;
 
         bool peerClosed = false;
+        auto scheduled = start + packetInterval;
+        auto nextPacket = scheduled;
+        const auto spinWindow = std::chrono::microseconds(80);
 
         while (attempts < planned && !stopped && !peerClosed) {
+            auto guard = (nextPacket == scheduled) ? spinWindow : 2 * spinWindow;
+            auto wake = nextPacket - guard;
             auto before = Clock::now();
-            std::this_thread::sleep_for(std::chrono::microseconds(sleepUs));
-            auto now = Clock::now();
+            auto now = before;
 
-            sleepTime += std::chrono::duration<double>(now - before).count();
-            double t = std::chrono::duration<double>(now - start).count();
-            long long due = t * mbps * 1e6 / (PACKET_SIZE * 8);
-            due = std::min(planned, due);
-
-            long long batchStart = attempts;
-
-            while (attempts < due && !stopped) {
-                header[2] = htonl(sent);
-                std::memcpy(packet, header, sizeof(header));
-                ++attempts;
-
-                if (send(udp, packet, sizeof(packet), MSG_DONTWAIT) == PACKET_SIZE) {
-                    ++sent;
-                } else {
-                    if (errors == 0) std::cerr << "Первая ошибка UDP: " << std::strerror(errno) << '\n';
-                    ++errors;
-                }
+            if (before < wake) {
+                std::this_thread::sleep_until(wake);
+                now = Clock::now();
+                sleepTime += std::chrono::duration<double>(now - before).count();
             }
 
-            maxBatch = std::max(maxBatch, attempts - batchStart);
+            while (now < nextPacket && !stopped)
+                now = Clock::now();
+
+            if (stopped) break;
+
+            header[2] = htonl(sent);
+            std::memcpy(packet, header, sizeof(header));
+            ++attempts;
+            maxBatch = 1;
+
+            if (send(udp, packet, sizeof(packet), MSG_DONTWAIT) == PACKET_SIZE) {
+                ++sent;
+            } else {
+                if (errors == 0)
+                    std::cerr << "Первая ошибка UDP: " << std::strerror(errno) << '\n';
+                ++errors;
+            }
+
+            scheduled += packetInterval;
+            nextPacket = std::max(scheduled, now + packetInterval / 2);
 
             if (std::chrono::duration<double>(Clock::now() - start).count() - previousTime >= 1) {
                 sample();
