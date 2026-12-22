@@ -22,6 +22,7 @@ from monitor import core_average, cpu, cpu_percent
 SCENARIOS = ('baseline', 'tx-cpu', 'rx-cpu', 'both-cpu')
 SATURATION_PERCENT = 95.0
 TX_STRESS_EXTRA_SECONDS = 40
+CAPTURE_KILL_AFTER = 10
 PRINT_LOCK = threading.Lock()
 
 
@@ -245,6 +246,7 @@ def main():
     total = len(args.rates) * args.repeats * len(args.scenarios)
     number = 0
     invalid_stress_runs = 0
+    killed_captures = 0
     for scenario in args.scenarios:
         # A CPU-starved sender can take longer to finish its planned packet count.
         extra = TX_STRESS_EXTRA_SECONDS if scenario in ('tx-cpu', 'both-cpu') else 0
@@ -281,7 +283,8 @@ def main():
                     cap = None
                     if not args.no_capture:
                         cap_duration = args.seconds + 15 + extra
-                        cap = launch('capture', ['sudo', '-n', 'timeout', '--signal=INT', '--kill-after=3s',
+                        cap = launch('capture', ['sudo', '-n', 'timeout', '--foreground', '--verbose',
+                            '--signal=TERM', f'--kill-after={CAPTURE_KILL_AFTER}s',
                             str(cap_duration), 'taskset', '-c', str(args.capture_cpu),
                             'tcpdump', '-i', 'lo', '-nn', '-s', '0', '-B', '32768',
                             '-Z', username, '-w', str(folder / 'data.pcap'),
@@ -306,17 +309,24 @@ def main():
                             raise RuntimeError(f'stress-{role} ended before receiver completion')
                     for role, _ in targets:
                         stop_group(processes[f'stress-{role}'])
+                    cap_rc = None
                     if cap is not None:
                         # End capture after RX, without sleeping through the extra margin.
-                        # If sudo cannot relay SIGINT, GNU timeout still bounds the capture.
+                        # If sudo cannot relay SIGTERM, GNU timeout still bounds the capture.
                         if extra and cap.poll() is None:
                             try:
-                                cap.send_signal(signal.SIGINT)
+                                cap.send_signal(signal.SIGTERM)
                             except (PermissionError, ProcessLookupError):
                                 pass
-                        cap_rc = cap.wait(timeout=20 + extra)
-                        if cap_rc not in (0, 124):
+                        cap_rc = cap.wait(timeout=20 + extra + CAPTURE_KILL_AFTER)
+                        if cap_rc in (137, -signal.SIGKILL):
+                            killed_captures += 1
+                            print(f'  WARNING: capture killed ({cap_rc}) in {folder.name}. '
+                                  'Keeping TX/RX results, skipping potentially incomplete PCAP.',
+                                  file=sys.stderr, flush=True)
+                        elif cap_rc not in (0, 124):
                             raise RuntimeError(f'Capture failed with status {cap_rc}; see terminal output')
+                    capture_ok = cap_rc in (0, 124)
                     r = load_csv(folder / 'rx.csv')[-1]
                     t = load_csv(folder / 'tx.csv')[-1]
                     if r['run_id'] != t['run_id'] or r['sent'] != t['sent']:
@@ -332,16 +342,16 @@ def main():
                     invalid_stress_runs += not saturated
                     capture_metrics = (count_capture(folder / 'data.pcap', int(r['run_id']),
                                                      int(r['sent']), int(r['packet_bytes']))
-                                       if cap is not None else
+                                       if capture_ok else
                                        dict(capture_packets='', capture_unique='', sent_absent_from_capture=''))
                     result = dict(scenario=scenario, repeat=repeat, **r, **capture_metrics,
                                   sender_cpu=args.sender_cpu, receiver_cpu=args.receiver_cpu,
                                   tx_core_busy_mean_percent=averages['tx'],
                                   rx_core_busy_mean_percent=averages['rx'],
                                   transfer_start_unix_seconds=start, transfer_end_unix_seconds=end,
-                                  stress_saturation_valid=int(saturated))
+                                  stress_saturation_valid=int(saturated), capture_exit_code=cap_rc)
                     result['capture_complete_vs_sender'] = (
-                        int(result['sent_absent_from_capture'] == 0) if cap is not None else '')
+                        int(result['sent_absent_from_capture'] == 0) if capture_ok else '')
                     result['folder'] = folder.name
                     with summary_path.open('a', newline='') as f:
                         writer = csv.DictWriter(f, fieldnames=list(result))
@@ -356,7 +366,7 @@ def main():
                     if not saturated:
                         print('  INVALID STRESS: mean CPU busy during transfer is below 95%; '
                               'stress_saturation_valid=0. Inspect CPU graphs and VM limits.', flush=True)
-                    if cap is not None and not result['capture_complete_vs_sender']:
+                    if capture_ok and not result['capture_complete_vs_sender']:
                         print('  PCAP is incomplete vs sender; capture gaps are not delivery loss.', flush=True)
                 finally:
                     for name, process in processes.items():
@@ -366,7 +376,7 @@ def main():
                     if cap is not None and cap.poll() is None:
                         print('Waiting for bounded capture to close safely...', flush=True)
                         try:
-                            cap.wait(timeout=cap_duration + 5)
+                            cap.wait(timeout=cap_duration + CAPTURE_KILL_AFTER + 5)
                         except subprocess.TimeoutExpired:
                             print('Capture wrapper did not finish; see terminal output.', flush=True)
                     for output in outputs.values():
@@ -375,7 +385,10 @@ def main():
     report = generate_report(root)
     print(f'DONE. Summary: {summary_path}\nGraphs: {report}', flush=True)
     print('Zero packet loss is a valid result.', flush=True)
-    return 1 if invalid_stress_runs else 0
+    if killed_captures:
+        print(f'WARNING: {killed_captures} captures killed. Check capture_exit_code in summary.csv.',
+              file=sys.stderr, flush=True)
+    return 1 if invalid_stress_runs or killed_captures else 0
 
 
 if __name__ == '__main__':
